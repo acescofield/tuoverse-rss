@@ -9,8 +9,8 @@
 路由:
   /                      使用说明与订阅链接生成器
   /rss/<book_id>         单书章节更新订阅 (book_id 为 8 位编号, 也可粘贴整本书的网址)
-  /rss/<id>?content=1    条目附带章节正文
-  /rss/<id>?limit=50     条目数量 (1-100, 默认 20)
+  /rss/<id>?content=N    条目附带章节正文, N 为起始页码 (1=从第一章开始)
+  /rss/<id>?limit=50     条目数量 (1-100, 默认 20; 全文源默认 100)
   /latest                全站最近更新书籍订阅
 """
 import argparse
@@ -236,11 +236,17 @@ def esc(s):
     return escape(str(s), {'"': "&quot;"})
 
 
-def build_book_rss(book_id, limit=20, with_content=False):
+def build_book_rss(book_id, limit=20, content_from=0):
     meta = get_book_meta(book_id)
     total = meta["chapter_count"]
-    limit = max(1, min(int(limit), 100, total))
-    pages = list(range(total, max(0, total - limit), -1))  # 最新在前
+    if content_from:
+        # 全文源: 从第 content_from 页开始取到最新, 默认最多 100 条
+        start = max(1, min(int(content_from), total))
+        cap = max(1, min(int(limit) or 100, 100))
+        pages = list(range(total, start - 1, -1))[:cap]  # 最新在前
+    else:
+        limit = max(1, min(int(limit), 100, total))
+        pages = list(range(total, max(0, total - limit), -1))  # 最新在前
 
     upd = parse_date(meta.get("date_modified")) or datetime.now(TZ_CN)
     book_url = f"{BASE}/novel/{book_id}/"
@@ -257,7 +263,7 @@ def build_book_rss(book_id, limit=20, with_content=False):
         link = f"{BASE}/novel/{book_id}/chapter-{n}.html"
         title = f"《{meta['title']}》第{n}页"
         body = ""
-        if with_content:
+        if content_from:
             try:
                 body = get_chapter_content(book_id, n)
             except Exception:
@@ -391,8 +397,10 @@ HOME_PAGE = """<!DOCTYPE html>
     <div>书籍编号：<b id="bid"></b></div>
     <div style="margin-top:10px">标准源（章节标题 + 简介）：</div>
     <code id="u1"></code>
-    <div>全文源（条目含章节正文，首次订阅会抓取最近章节，之后每次只抓新章节）：</div>
+    <div>全文源·从头开始（条目含章节正文）：</div>
     <code id="u2"></code>
+    <div style="margin-top:8px">全文源起始页码（如 5 = 从第 5 页开始订阅）：</div>
+    <input id="start" type="number" min="1" placeholder="5" style="width:120px;margin-bottom:0">
   </div>
 
   <h2>在 FreshRSS 中添加</h2>
@@ -408,8 +416,8 @@ HOME_PAGE = """<!DOCTYPE html>
   <h2>路由说明</h2>
   <ul class="muted">
     <li><code class="inline">/rss/编号</code> — 单书章节更新；编号是书页网址里 <code class="inline">/novel/xxxxxxxx/</code> 的 8 位字符</li>
-    <li><code class="inline">/rss/编号?content=1</code> — 条目附带章节全文（正文永久本地缓存）</li>
-    <li><code class="inline">/rss/编号?limit=50</code> — 首次订阅时包含的条目数，默认 20，最多 100</li>
+    <li><code class="inline">/rss/编号?content=N</code> — 条目附带章节全文（正文永久本地缓存），<b>N 为起始页码</b>：content=1 从第一章开始，content=5 从第 5 页开始，一直取到最新（默认最多 100 条）</li>
+    <li><code class="inline">/rss/编号?limit=50</code> — 条目数量上限（1-100）；标准源默认 20，全文源默认 100</li>
     <li><code class="inline">/latest</code> — 全站最近更新书籍</li>
   </ul>
   <p class="muted">提示：沱书按「页」发布内容，没有分章标题，因此条目名为「第 N 页」。书籍元数据缓存 30 分钟，FreshRSS 抓取间隔建议 1 小时以上。</p>
@@ -421,9 +429,11 @@ function gen() {
   if (!m) { alert('未找到 8 位书籍编号，请检查输入'); return; }
   var id = m[0].toLowerCase();
   var base = location.origin;
+  var start = parseInt(document.getElementById('start').value, 10);
+  var from = (start >= 1) ? start : 1;
   document.getElementById('bid').textContent = id;
   document.getElementById('u1').textContent = base + '/rss/' + id;
-  document.getElementById('u2').textContent = base + '/rss/' + id + '?content=1';
+  document.getElementById('u2').textContent = base + '/rss/' + id + '?content=' + from;
   document.getElementById('r').style.display = 'block';
 }
 document.getElementById('h-local').textContent = location.origin + '/rss/编号';
@@ -494,8 +504,17 @@ class Handler(BaseHTTPRequestHandler):
                            "text/plain; charset=utf-8", 404)
                 return
             limit = int(query.get("limit", "20") or 20)
-            with_content = query.get("content", "") in ("1", "true", "yes")
-            rss = build_book_rss(book_id, limit, with_content)
+            content_raw = query.get("content", "")
+            m = re.match(r"^\d+$", content_raw)
+            if m:
+                content_from = max(1, int(m.group(0)))
+            elif content_raw in ("true", "yes"):
+                content_from = 1
+            else:
+                content_from = 0
+            if content_from and "limit" not in query:
+                limit = 100
+            rss = build_book_rss(book_id, limit, content_from)
             rss = rss.replace("__HOST__", self.headers.get("Host", "localhost:7100"))
             self._send(rss, "application/rss+xml; charset=utf-8")
             return
